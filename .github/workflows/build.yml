@@ -1,0 +1,160 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.5'
+      - name: Generate Project and Build
+        run: |
+          mkdir -p app/src/main/java/com/ai/voice
+          printf 'pluginManagement{repositories{google();mavenCentral();gradlePluginPortal()}}\ndependencyResolutionManagement{repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS);repositories{google();mavenCentral()}}\nrootProject.name="AIVoice"\ninclude(":app")\n' > settings.gradle.kts
+          printf 'plugins{id("com.android.application") version "8.2.2" apply false;id("org.jetbrains.kotlin.android") version "1.9.22" apply false}\n' > build.gradle.kts
+          printf 'android.useAndroidX=true\norg.gradle.jvmargs=-Xmx2048m\n' > gradle.properties
+          cat << 'END_GRADLE' > app/build.gradle.kts
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.ai.voice"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.ai.voice"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.core:core-ktx:1.12.0")
+              implementation("androidx.appcompat:appcompat:1.6.1")
+              implementation("com.google.android.material:material:1.11.0")
+              implementation("com.squareup.okhttp3:okhttp:4.12.0")
+              implementation("dev.rikka.shizuku:api:13.1.5")
+              implementation("dev.rikka.shizuku:provider:13.1.5")
+          }
+          END_GRADLE
+          cat << 'END_MANIFEST' > app/src/main/AndroidManifest.xml
+          <manifest xmlns:android="http://android.com">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
+              <application android:label="AI甜美變聲" android:usesCleartextTraffic="true" android:theme="@style/Theme.Material3.DayNight.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <provider android:name="rikka.shizuku.ShizukuProvider" android:authorities="${applicationId}.shizuku" android:multiprocess="false" android:enabled="true" android:exported="true" android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+              </application>
+          </manifest>
+          END_MANIFEST
+          cat << 'END_KT' > app/src/main/java/com/ai/voice/MainActivity.kt
+          package com.ai.voice
+          import android.annotation.SuppressLint
+          import android.content.pm.PackageManager
+          import android.media.*
+          import android.os.Bundle
+          import android.widget.*
+          import androidx.appcompat.app.AppCompatActivity
+          import okhttp3.*
+          import okio.ByteString
+          import okio.ByteString.Companion.toByteString
+          import rikka.shizuku.Shizuku
+          import java.util.concurrent.LinkedBlockingQueue
+          import kotlin.concurrent.thread
+
+          class MainActivity : AppCompatActivity() {
+              private val rate = 48000
+              private val chunk = rate * 2 * 2 * 2
+              private val preBuf = (rate * 2 * 2 * 3.5).toInt()
+              private var running = false
+              private var ws: WebSocket? = null
+              private val queue = LinkedBlockingQueue<ByteArray>()
+              private lateinit var status: TextView
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val ui = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(60, 120, 60, 60) }
+                  val ip = EditText(this).apply { setText("ws://YOUR_CLOUD_IP:8000/ws") }
+                  val btn = Button(this).apply { text = "啟動變聲" }
+                  status = TextView(this).apply { text = "請先啟動 Shizuku"; setPadding(0, 40, 0, 0) }
+                  ui.addView(ip); ui.addView(btn); ui.addView(status); setContentView(ui)
+
+                  Shizuku.addRequestPermissionResultListener { _, res ->
+                      if (res == PackageManager.PERMISSION_GRANTED) status.text = "已授權，請再按啟動"
+                  }
+                  btn.setOnClickListener {
+                      if (!running) {
+                          if (!Shizuku.pingBinder()) { status.text = "請先開啟 Shizuku"; return@setOnClickListener }
+                          if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) { Shizuku.requestPermission(1); return@setOnClickListener }
+                          startStream(ip.text.toString()); btn.text = "停止"
+                      } else {
+                          running = false; ws?.close(1000, "stop"); btn.text = "啟動變聲"; status.text = "已停止"
+                      }
+                  }
+              }
+
+              @SuppressLint("MissingPermission")
+              private fun startStream(url: String) {
+                  running = true; queue.clear(); status.text = "連線中..."
+                  ws = OkHttpClient().newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
+                      override fun onOpen(w: WebSocket, r: Response) {
+                          runOnUiThread { status.text = "緩衝 3.5 秒中..." }
+                          thread {
+                              val rec = AudioRecord(MediaRecorder.AudioSource.REMOTE_SUBMIX, rate, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT, chunk)
+                              rec.startRecording()
+                              val buf = ByteArray(chunk)
+                              while (running) {
+                                  var readTotal = 0
+                                  while (readTotal < chunk && running) {
+                                      val n = rec.read(buf, readTotal, chunk - readTotal)
+                                      if (n > 0) readTotal += n
+                                  }
+                                  if (running) w.send(buf.toByteString(0, chunk))
+                              }
+                              rec.stop(); rec.release()
+                          }
+                          thread {
+                              val track = AudioTrack.Builder()
+                                  .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                                  .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
+                                  .setBufferSizeInBytes(chunk).setTransferMode(AudioTrack.MODE_STREAM).build()
+                              var sum = 0; val initList = mutableListOf<ByteArray>()
+                              while (running && sum < preBuf) {
+                                  val c = queue.poll()
+                                  if (c != null) { initList.add(c); sum += c.size } else Thread.sleep(50)
+                              }
+                              if (!running) return@thread
+                              runOnUiThread { status.text = "播放甜美女聲中" }
+                              track.play()
+                              initList.forEach { track.write(it, 0, it.size) }
+                              while (running) { val next = queue.take(); track.write(next, 0, next.size) }
+                              track.stop(); track.release()
+                          }
+                      }
+                      override fun onMessage(w: WebSocket, bytes: ByteString) { queue.offer(bytes.toByteArray()) }
+                      override fun onFailure(w: WebSocket, t: Throwable, r: Response?) { runOnUiThread { status.text = "錯誤: ${t.message}" }; running = false }
+                  })
+              }
+          }
+          END_KT
+          gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AI-Voice-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
